@@ -18,6 +18,9 @@
 > without a GPU and the game's servers. Where the essay gives ms or MB figures, they come from byte counts, an
 > offline replay of the page's own decoders in Node, or first-principles estimates, and the text says which.
 
+> **Weak 4 GB Chromebooks / Sodium:** see [`CHROMEBOOK_AND_SODIUM.md`](CHROMEBOOK_AND_SODIUM.md). It has a launch URL
+> that needs no edits to the HTML, and an assessment of whether Sodium's chunk building can be integrated.
+
 ---
 
 ## 0. Method
@@ -170,7 +173,7 @@ every major GC on bigger ones is long.
 | 6 | Frame pacing: rAF → MessageChannel hop, `gl.flush()` + 3-fence pacer polling on 2 ms timers (≥4 ms clamp, ≤250 ms) | JSBody `BrowserGlfw::scheduleFrameYield` (R-6, R-7) | uneven frame times, +1 frame of input latency |
 | 7 | Auto-resolution cannot go below 1.0×, and auto-DPR targets 120 fps | `HTML:L1820`, `L1543`; resolver `clamp(…,1.0,3.0)` on `minDpr` (R-11) | GPU-bound machines get no automatic relief |
 | 8 | Sounds decoded by **pure-Java JOrbis** on the main thread, on first play, cached forever and duplicated JS-side | `#68604 SoundBufferLibrary::lambda$getCompleteBuffer$0`; `BrowserOpenAL::bufferDataJs`; 0 `preload` (L-6) | hitch on every new sound; up to ≈1 GB of PCM if everything is heard |
-| 9 | CPU shadows of GPU buffers (≤64 MB) with **synchronous `getBufferSubData`** readbacks; base-vertex emulation via CPU index rewriting | JSBody `initializeJs` / `initializeDrawCompatibilityJs` (R-3, R-4) | random 1–20 ms stalls |
+| 9 | CPU shadows of GPU buffers (cap **1 GB** by default, `HTML:L1564–1572`) with **synchronous `getBufferSubData`** readbacks; base-vertex emulation via CPU index rewriting | JSBody `initializeJs` / `initializeDrawCompatibilityJs` (R-3, R-4) | random 1–20 ms stalls |
 | 10 | Boot decodes three payloads **concurrently** into **2.22×** over-sized scratch buffers while 247 MB of UTF-16 text is pinned | `HTML:L1146–1178`, `L1151`, `L1170`, `L1344`, `L1350`, `L1410` (M-1, M-2) | ≈620 MB decode peak → OOM on low-RAM devices |
 | 11 | Big resident leftovers: unrevoked 152 MB wasm Blob URL, 86.4 MB asset pack, 50.7 MB name section, 33 MB data section twice | `HTML:L1415`, `L1511`; sections (M-3, M-5, M-6) | longer GCs, OOM later in session |
 | 12 | Page-side timer storm and always-on telemetry | 14 `setInterval`s incl. **10 ms forever** at `HTML:L1342`; 545 GL stat keys (L-1, C-5, R-8) | constant main-thread interruptions |
@@ -309,10 +312,17 @@ an LRU (or size it at 1024), and key the slow map by a numeric hash rather than 
 
 ---
 
-### R-4 · Up to 64 MB of CPU "shadow" copies of GPU buffers, filled by synchronous `getBufferSubData` · *confirmed*
+### R-4 · Up to **1 GB** of CPU "shadow" copies of GPU buffers, filled by synchronous `getBufferSubData` · *confirmed*
 
 **Where:** `JSBody BrowserOpenGL::initializeJs`: `maxTotalBufferShadowBytes` (fallback `64*1024*1024`),
 `maxSingleBufferShadowBytes` (`16*1024*1024`), `ensureBufferShadow`, `crossKindBufferCopy`, `shadowBufferSubData`.
+**The launcher overrides those fallbacks.** At `HTML:L1564–1572` it sets
+`window.__gaiusMaxSingleBufferShadowBytes = Math.min(256, Number(urlParams.get("singleShadowMB")) || 256) * 1024 * 1024`
+and `window.__gaiusMaxTotalBufferShadowBytes = Math.min(1024, Number(urlParams.get("totalShadowMB")) || 1024) * 1024 * 1024`.
+`maxTotalBufferShadowBytes()` reads `__gaiusMaxTotalBufferShadowBytes` when it is set, so the **effective default caps are
+1024 MB total and 256 MB per buffer**. On a 4 GB device that cap is far larger than the memory actually available. Passing
+`?totalShadowMB=0` does not help: `0 || 1024` gives 1024. *(An earlier revision of this report said "64 MB". That is the
+JSBody fallback, which the launcher overrides.)*
 Shadows are triggered by `markBufferShadowRequired(…, 'cross-kind-copy-source' | 'misaligned-attrib-binding' |
 'texture-buffer' | 'base-vertex-index')`.
 
@@ -1001,7 +1011,8 @@ Gains are engineering estimates unless marked measured.
 
 | Rank | ID | Fix | Type | Effort | Expected gain |
 |---:|---|---|:-:|:-:|---|
-| 1 | C-2 | Cap meshing at 4 ms per frame (pre-seed `__gaiusAdaptiveMeshing`) | W | S | removes the 8–12 ms meshing spikes while moving |
+| 1 | C-2 | Cap meshing at 4 ms per frame (pre-seed `__gaiusAdaptiveMeshing`, or `?meshMaxMs=4`) | W | S | removes the 8–12 ms meshing spikes while moving |
+| 1b | R-4 | Lower the default shadow cap from 1024/256 MB to e.g. 128/32 MB (`HTML:L1564–1572`, or `?totalShadowMB=128&singleShadowMB=32`) | W | S | bounds a potential 1 GB of CPU copies (check rendering) |
 | 2 | R-11 | Auto render-scale down to 0.5 through `__gaiusUserRenderScale` (the DPR floor is clamped to 1.0); derive `targetFps` from refresh | W | S | large FPS gain on fill-rate-bound GPUs |
 | 3 | R-6 | Disable or relax the GPU fence pacer (pre-seed `__gaiusGpuPacer`) | W | S | even frame pacing; no 4 ms quantised waits |
 | 4 | C-5, L-1 | Clear the 10 ms bridge poller; merge 100 ms UI pollers; Web Locks lease | W | S | −100+ wake-ups/s; no sync localStorage writes |
@@ -1021,7 +1032,7 @@ Gains are engineering estimates unless marked measured.
 | 18 | L-6 | Native `decodeAudioData`, AudioBuffers JS-side only, LRU cap, pre-decode common sounds | J | M | no first-play hitches; bounded memory |
 | 19 | R-7 | Resume the frame fiber inside the rAF callback | J | M | −1 frame of latency; steadier vsync |
 | 20 | R-3 | Bake base-vertex into indices at upload; LRU (not clear-all) for the shifted-index cache | J/W | M | no CPU index rewriting or per-draw string keys |
-| 21 | R-4, R-5 | Avoid cross-kind copies and misaligned formats; `texStorage2D` + `texSubImage2D` for texture buffers | J/W | M | no `getBufferSubData` stalls; −64 MB shadows |
+| 21 | R-4, R-5 | Avoid cross-kind copies and misaligned formats; `texStorage2D` + `texSubImage2D` for texture buffers | J/W | M | no `getBufferSubData` stalls; shadows not needed (default cap 1 GB) |
 | 22 | L-7 | AudioWorklet mic capture; Opus in a worker | J | M | no voice dropouts under load |
 | 23 | L-3 | Cap client tick catch-up at 2–3; move file persistence to idle time | J | S | no hitch spirals |
 | 24 | M-4 | Split `teavm@initializer` (4.71 MB function); keep datafixers, Realms and gametest out of the client | B | M | faster compile and start; −5+ MB code |
